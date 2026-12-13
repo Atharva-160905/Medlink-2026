@@ -308,6 +308,35 @@ export default function PatientDashboard() {
     }
   }
 
+  const handleDeleteDocument = async (doc) => {
+    if (!doc) return
+    if (!confirm('Permanently delete this medical record?')) return
+    try {
+      if (doc.storage_path) {
+        const { error: storageError } = await supabase.storage
+          .from('patient_documents')
+          .remove([doc.storage_path])
+
+        if (storageError) console.warn('Storage delete warning:', storageError)
+      }
+
+      const { error: dbError } = await supabase
+        .from('documents')
+        .delete()
+        .eq('id', doc.id)
+
+      if (dbError) throw dbError
+
+      setDocuments((prev) => prev.filter((item) => item.id !== doc.id))
+      if (activeSummaryDoc?.id === doc.id) {
+        setActiveSummaryDoc(null)
+      }
+      await loadData(profile.id)
+    } catch (error) {
+      alert('Delete failed: ' + error.message)
+    }
+  }
+
   async function handleSummarize(doc, forceRegenerate = false) {
     const existingSummary = doc.summary || summaries[doc.id]
     if (existingSummary && !forceRegenerate) {
@@ -1585,12 +1614,7 @@ export default function PatientDashboard() {
             {/* Footer */}
             <div className="p-4 border-t border-slate-100 bg-slate-50 flex items-center justify-between">
               <button
-                onClick={() => {
-                  if (confirm('Permanently delete this medical record?')) {
-                    handleDeleteDocument(activeSummaryDoc)
-                    setActiveSummaryDoc(null)
-                  }
-                }}
+                onClick={() => handleDeleteDocument(activeSummaryDoc)}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:text-red-700 p-1"
               >
                 <Trash2 className="h-3.5 w-3.5" />
