@@ -17,16 +17,16 @@ export default function ChatModal({
     const [newMessage, setNewMessage] = useState('')
     const messagesEndRef = useRef(null)
 
+    const scrollToBottom = () => {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
+    }
+
     // Auto-scroll to bottom
     useEffect(() => {
         if (isOpen) {
             scrollToBottom()
         }
     }, [isOpen, messages])
-
-    const scrollToBottom = () => {
-        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
-    }
 
     const handleSend = () => {
         if (!newMessage.trim()) return

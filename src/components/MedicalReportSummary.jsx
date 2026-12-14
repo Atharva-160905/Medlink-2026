@@ -133,7 +133,7 @@ function parseMedicalSummary(rawText) {
       .replace(/^#+\s*/, '')
       .replace(/\*\*/g, '')
       .replace(/:$/, '')
-      .replace(/^\d+[\.\)]\s*/, '')
+      .replace(/^\d+[.)]\s*/, '')
       .trim()
   }
 
@@ -160,8 +160,8 @@ function parseMedicalSummary(rawText) {
       }
 
       // Check if line is a bullet item (* or - or • or 1.)
-      if (/^(\*|\-|•|\d+[\.\)])\s+/.test(trimmed)) {
-        const itemContent = trimmed.replace(/^(\*|\-|•|\d+[\.\)])\s+/, '').trim()
+      if (/^([*\-•]|\d+[.)])\s+/.test(trimmed)) {
+        const itemContent = trimmed.replace(/^([*\-•]|\d+[.)])\s+/, '').trim()
         currentSection.items.push(itemContent)
       } else {
         currentSection.paragraphs.push(trimmed)

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import {
@@ -60,30 +60,7 @@ export default function DoctorDashboard() {
   const [activeDocModal, setActiveDocModal] = useState(null)
   const [docModalTab, setDocModalTab] = useState('original') // 'original' | 'summary'
 
-  useEffect(() => {
-    checkUser()
-  }, [])
-
-  const checkUser = async () => {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (!user) {
-      navigate('/login')
-      return
-    }
-
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user.id)
-      .single()
-
-    setProfile(profile)
-    loadPatients(user.id)
-  }
-
-  const loadPatients = async (doctorId) => {
+  const loadPatients = useCallback(async (doctorId) => {
     setLoading(true)
     try {
       const { data, error } = await supabase.rpc('get_my_links')
@@ -112,7 +89,51 @@ export default function DoctorDashboard() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
+
+  const checkUser = useCallback(async () => {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+    if (!user) {
+      navigate('/login')
+      return
+    }
+
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', user.id)
+      .single()
+
+    if (profile?.role === 'patient') {
+      navigate('/patient')
+      return
+    }
+
+    setProfile(profile)
+    loadPatients(user.id)
+  }, [navigate, loadPatients])
+
+  useEffect(() => {
+    checkUser()
+  }, [checkUser])
+
+  // Keep tab synced if auth session changes or another account logs in from another tab
+  useEffect(() => {
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT' || !session?.user) {
+        navigate('/login')
+        return
+      }
+      if (profile?.id && session.user.id !== profile.id) {
+        window.location.reload()
+      }
+    })
+    return () => subscription.unsubscribe()
+  }, [navigate, profile?.id])
 
   const loadPatientDetails = async (patientId) => {
     // Load docs and rx
@@ -296,28 +317,81 @@ export default function DoctorDashboard() {
     }
   }
 
-  const loadMessages = async (rxId) => {
-    if (!selectedPatient) return
-    try {
-      const { data, error } = await supabase
-        .from('direct_messages')
-        .select('*, sender:profiles!sender_id(full_name, role)')
-        .eq('link_id', selectedPatient.id)
-        .order('created_at', { ascending: true })
+  const loadMessages = useCallback(
+    async (rxId, linkId = selectedPatient?.id) => {
+      if (!linkId) return
+      try {
+        let query = supabase
+          .from('direct_messages')
+          .select('*, sender:profiles!sender_id(full_name, role)')
+          .eq('link_id', linkId)
 
-      if (error) throw error
-      setMessages((prev) => ({ ...prev, [rxId]: data || [] }))
-    } catch (err) {
-      console.error('Chat Load Error:', err)
+        query =
+          rxId === 'GLOBAL'
+            ? query.is('prescription_id', null)
+            : query.eq('prescription_id', rxId)
+
+        const { data, error } = await query.order('created_at', { ascending: true })
+
+        if (error) throw error
+        setMessages((prev) => ({ ...prev, [rxId]: data || [] }))
+      } catch (err) {
+        console.error('Chat Load Error:', err)
+      }
+    },
+    [selectedPatient?.id]
+  )
+
+  // Real-time subscription for active patient chat
+  useEffect(() => {
+    if (!expandedRx || !selectedPatient?.id) return
+    const linkId = selectedPatient.id
+
+    const channel = supabase
+      .channel(`doctor-chat-${linkId}-${expandedRx}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'direct_messages',
+          filter: `link_id=eq.${linkId}`,
+        },
+        (payload) => {
+          const incomingRxId = payload?.new?.prescription_id ?? null
+          const expectedRxId = expandedRx === 'GLOBAL' ? null : expandedRx
+          if (incomingRxId !== expectedRxId) return
+          loadMessages(expandedRx, linkId)
+        }
+      )
+      .subscribe()
+
+    return () => {
+      supabase.removeChannel(channel)
     }
-  }
+  }, [expandedRx, selectedPatient?.id, loadMessages])
 
   const sendMessage = async (rxId, text) => {
     if (!text?.trim() || !selectedPatient) return
     try {
+      const {
+        data: { user },
+        error: authError,
+      } = await supabase.auth.getUser()
+      if (authError || !user) {
+        throw new Error('Your session expired. Please sign in again.')
+      }
+      if (profile?.id && user.id !== profile.id) {
+        alert('Another account signed in on a different tab. Reloading to sync your session.')
+        window.location.reload()
+        return
+      }
+
+      const prescriptionId = rxId === 'GLOBAL' ? null : rxId
       const { error } = await supabase.from('direct_messages').insert({
         link_id: selectedPatient.id,
-        sender_id: profile.id,
+        prescription_id: prescriptionId,
+        sender_id: user.id,
         message_text: text,
       })
       if (error) throw error

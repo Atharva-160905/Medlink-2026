@@ -24,18 +24,18 @@ import {
 } from 'lucide-react'
 import Logo from '../components/Logo'
 
+const NAV_LINKS = [
+  { id: 'interactive-preview', label: 'Report Translation' },
+  { id: 'how-it-works', label: 'How It Works' },
+  { id: 'for-clinicians', label: 'For Clinicians' },
+  { id: 'safety-guardrails', label: 'Safety & Privacy' },
+]
+
 export default function LandingPage() {
   const [activeDemoTab, setActiveDemoTab] = useState('cbc') // 'cbc' or 'lipid'
   const [activePersona, setActivePersona] = useState('patient') // 'patient' or 'doctor'
   const [activeNav, setActiveNav] = useState('interactive-preview')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
-
-  const navLinks = [
-    { id: 'interactive-preview', label: 'Report Translation' },
-    { id: 'how-it-works', label: 'How It Works' },
-    { id: 'for-clinicians', label: 'For Clinicians' },
-    { id: 'safety-guardrails', label: 'Safety & Privacy' },
-  ]
 
   // Track active section on scroll
   useEffect(() => {
@@ -46,7 +46,7 @@ export default function LandingPage() {
       }
 
       const scrollPosition = window.scrollY + 220
-      for (const link of navLinks) {
+      for (const link of NAV_LINKS) {
         const el = document.getElementById(link.id)
         if (el) {
           const top = el.offsetTop
@@ -119,7 +119,7 @@ export default function LandingPage() {
 
             {/* Interactive Nav Links with Hover & Selected Effect */}
             <div className="hidden md:flex items-center bg-stone-200/60 p-1 rounded-full border border-stone-200/80">
-              {navLinks.map((link) => {
+              {NAV_LINKS.map((link) => {
                 const isSelected = activeNav === link.id
                 return (
                   <a
@@ -170,7 +170,7 @@ export default function LandingPage() {
         {mobileMenuOpen && (
           <div className="md:hidden bg-[#FAFAF9] border-t border-stone-200 px-4 pt-3 pb-5 space-y-2 animate-in fade-in slide-in-from-top-2 duration-200 shadow-lg">
             <div className="space-y-1">
-              {navLinks.map((link) => {
+              {NAV_LINKS.map((link) => {
                 const isSelected = activeNav === link.id
                 return (
                   <a

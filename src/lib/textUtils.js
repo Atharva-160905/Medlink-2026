@@ -56,7 +56,7 @@ function cleanExtractedText(text) {
         // STRICT PII / Noise Removal (Replaced with empty string, not placeholders)
 
         // Emails
-        cleaned = cleaned.replace(/\b[\w\.-]+@[\w\.-]+\.\w{2,4}\b/g, '');
+        cleaned = cleaned.replace(/\b[\w.-]+@[\w.-]+\.\w{2,4}\b/g, '');
         // Phone numbers (Generic patterns)
         cleaned = cleaned.replace(/(?:\+?\d{1,3}[ -]?)?\(?\d{3}\)?[ -]?\d{3}[ -]?\d{4}/g, '');
         // URLs

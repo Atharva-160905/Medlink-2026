@@ -1,5 +1,4 @@
-/* eslint-disable react/prop-types */
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import {
@@ -34,7 +33,6 @@ export default function ProfilePage() {
   const { id } = useParams()
   const navigate = useNavigate()
   const [viewerId, setViewerId] = useState(null)
-  const [viewerRole, setViewerRole] = useState(null)
   const [profile, setProfile] = useState(null)
   const [loading, setLoading] = useState(true)
   const [editing, setEditing] = useState(false)
@@ -63,11 +61,7 @@ export default function ProfilePage() {
     { label: 'Tiger', url: '/avatars/patients/tiger.svg' },
   ]
 
-  useEffect(() => {
-    fetchProfile()
-  }, [id])
-
-  const fetchProfile = async () => {
+  const fetchProfile = useCallback(async () => {
     setLoading(true)
     try {
       // 1. Get Current User
@@ -77,15 +71,7 @@ export default function ProfilePage() {
       if (!user) throw new Error('Not authenticated')
       setViewerId(user.id)
 
-      // 2. Get Viewer Role
-      const { data: viewerProfile } = await supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', user.id)
-        .single()
-      setViewerRole(viewerProfile?.role)
-
-      // 3. Determine Target Profile ID
+      // 2. Determine Target Profile ID
       const targetId = id || user.id
       const isSelf = targetId === user.id
 
@@ -140,7 +126,11 @@ export default function ProfilePage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [id])
+
+  useEffect(() => {
+    fetchProfile()
+  }, [fetchProfile])
 
   const handleCopyId = () => {
     if (!profile?.public_id) return
@@ -181,7 +171,7 @@ export default function ProfilePage() {
       const updates = {
         updated_at: new Date(),
         full_name: formData.full_name?.trim() || profile.full_name,
-        avatar_url: formData.avatar_url ?? profile.avatar_url,
+        avatar_url: formData.avatar_url === undefined ? profile.avatar_url : formData.avatar_url,
         ...(profile.role === 'patient'
           ? {
               age: formData.age || null,

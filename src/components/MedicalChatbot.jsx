@@ -36,7 +36,7 @@ export default function MedicalChatbot() {
     try {
       const answer = await explainMedicalTerm(userText)
       setMessages((prev) => [...prev, { role: 'bot', text: answer }])
-    } catch (error) {
+    } catch {
       setMessages((prev) => [
         ...prev,
         {
