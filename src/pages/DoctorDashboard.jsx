@@ -86,12 +86,27 @@ export default function DoctorDashboard() {
   const loadPatients = async (doctorId) => {
     setLoading(true)
     try {
-      const { data } = await supabase
-        .from('doctor_patient_links')
-        .select('*, patient:profiles!patient_id(*)')
-        .eq('doctor_id', doctorId)
+      const { data, error } = await supabase.rpc('get_my_links')
+      if (error) throw error
 
-      setPatients(data || [])
+      const mapped = (data || [])
+        .filter((link) => link.doctor_id === doctorId)
+        .map((link) => ({
+          id: link.id,
+          doctor_id: link.doctor_id,
+          patient_id: link.patient_id,
+          status: link.status,
+          created_by: link.created_by,
+          created_at: link.created_at,
+          patient: {
+            id: link.patient_id,
+            full_name: link.patient_full_name,
+            public_id: link.patient_public_id,
+            avatar_url: link.patient_avatar_url,
+          },
+        }))
+
+      setPatients(mapped)
     } catch (e) {
       console.error(e)
     } finally {
@@ -142,12 +157,11 @@ export default function DoctorDashboard() {
         return
       }
 
-      const { data: pat, error: patError } = await supabase
-        .from('profiles')
-        .select('id, full_name')
-        .eq('role', 'patient')
-        .eq('public_id', patientIdInput.trim())
-        .single()
+      const { data: patRows, error: patError } = await supabase.rpc('lookup_profile_by_public_id', {
+        p_public_id: patientIdInput.trim(),
+        p_role: 'patient',
+      })
+      const pat = patRows?.[0]
 
       if (patError || !pat) {
         alert('Patient not found with ID: ' + patientIdInput.trim())

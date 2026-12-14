@@ -123,14 +123,31 @@ export default function PatientDashboard() {
         .order('created_at', { ascending: false })
       setPrescriptions(rx || [])
 
-      // 3. Links (Active & Pending)
-      const { data: links } = await supabase
-        .from('doctor_patient_links')
-        .select('*, doctor:profiles!doctor_id(full_name, public_id, avatar_url)')
-        .eq('patient_id', userId)
+      // 3. Links (Active & Pending) via safe directory RPC (excludes sensitive medical fields)
+      const { data: linkRows, error: linksError } = await supabase.rpc('get_my_links')
+      if (linksError) throw linksError
 
-      const active = links?.filter((l) => l.status === 'active') || []
-      const pending = links?.filter((l) => l.status === 'pending') || []
+      const links = (linkRows || [])
+        .filter((l) => l.patient_id === userId)
+        .map((l) => ({
+          id: l.id,
+          doctor_id: l.doctor_id,
+          patient_id: l.patient_id,
+          status: l.status,
+          created_by: l.created_by,
+          created_at: l.created_at,
+          doctor: {
+            id: l.doctor_id,
+            full_name: l.doctor_full_name,
+            public_id: l.doctor_public_id,
+            avatar_url: l.doctor_avatar_url,
+            specialization: l.doctor_specialization,
+            hospital_name: l.doctor_hospital_name,
+          },
+        }))
+
+      const active = links.filter((l) => l.status === 'active')
+      const pending = links.filter((l) => l.status === 'pending')
 
       setDoctors(active)
       setRequests(pending)
@@ -348,28 +365,31 @@ export default function PatientDashboard() {
     try {
       setSummarizing((prev) => ({ ...prev, [doc.id]: true }))
 
-      // 1. Get Signed URL
-      const { data, error } = await supabase.storage
-        .from('patient_documents')
-        .createSignedUrl(doc.storage_path, 300)
-      if (error) throw error
-
-      // 2. Generate Summary using Gemini Multimodal Vision
+      // Generate Summary via secure Edge Function (Gemini Multimodal Vision)
       let summary = ''
       try {
-        summary = await generateMedicalSummary(data.signedUrl, doc.filename || doc.storage_path)
+        summary = await generateMedicalSummary({
+          storagePath: doc.storage_path,
+          filename: doc.filename || doc.storage_path,
+        })
       } catch (multimodalErr) {
         console.error('Multimodal summary error:', multimodalErr)
         const isPdf = (doc.filename || doc.storage_path || '').toLowerCase().includes('.pdf')
         if (
           isPdf ||
+          multimodalErr.message?.includes('GEMINI_API_KEY') ||
           multimodalErr.message?.includes('API Key') ||
           multimodalErr.message?.includes('Quota') ||
+          multimodalErr.message?.includes('Unauthorized') ||
           multimodalErr.message?.includes('Gemini Error')
         ) {
           throw multimodalErr
         }
         // Fallback for non-PDF image OCR
+        const { data, error } = await supabase.storage
+          .from('patient_documents')
+          .createSignedUrl(doc.storage_path, 300)
+        if (error) throw error
         const text = await extractTextFromUrl(data.signedUrl)
         summary = await generateMedicalSummary(text)
       }
@@ -411,13 +431,12 @@ export default function PatientDashboard() {
         return
       }
 
-      // Find doctor by public ID
-      const { data: doc, error: docError } = await supabase
-        .from('profiles')
-        .select('id, full_name')
-        .eq('role', 'doctor')
-        .eq('public_id', doctorIdInput.trim())
-        .single()
+      // Find doctor by public ID via safe directory RPC
+      const { data: docRows, error: docError } = await supabase.rpc('lookup_profile_by_public_id', {
+        p_public_id: doctorIdInput.trim(),
+        p_role: 'doctor',
+      })
+      const doc = docRows?.[0]
 
       if (docError || !doc) {
         alert('Doctor not found with ID: ' + doctorIdInput.trim())
