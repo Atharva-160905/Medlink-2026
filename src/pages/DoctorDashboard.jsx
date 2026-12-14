@@ -200,6 +200,8 @@ export default function DoctorDashboard() {
 
     setSubmittingRx(true)
     const medText = newRx.trim() || 'See attached care document(s)'
+    let createdRxId = null
+    const uploadedPaths = []
 
     try {
       // Create prescription
@@ -214,6 +216,7 @@ export default function DoctorDashboard() {
         .single()
 
       if (rxError) throw rxError
+      createdRxId = rxData.id
 
       // Upload files if any
       for (const file of uploadFiles) {
@@ -226,20 +229,37 @@ export default function DoctorDashboard() {
           .upload(filePath, file)
 
         if (uploadError) throw uploadError
+        uploadedPaths.push(filePath)
 
-        await supabase.from('prescription_documents').insert({
+        const { error: docInsertError } = await supabase.from('prescription_documents').insert({
           prescription_id: rxData.id,
           doctor_id: profile.id,
           filename: file.name,
           storage_path: filePath,
           file_type: fileExt,
         })
+
+        if (docInsertError) throw docInsertError
       }
 
       setNewRx('')
       setUploadFiles([])
       loadPatientDetails(selectedPatient.patient.id)
     } catch (e) {
+      // Roll back partially created storage files and prescription row
+      if (uploadedPaths.length > 0) {
+        await supabase.storage
+          .from('patient_documents')
+          .remove(uploadedPaths)
+          .catch((cleanupErr) => console.warn('Storage rollback warning:', cleanupErr))
+      }
+      if (createdRxId) {
+        await supabase
+          .from('prescriptions')
+          .delete()
+          .eq('id', createdRxId)
+          .catch((cleanupErr) => console.warn('Prescription rollback warning:', cleanupErr))
+      }
       alert('Error issuing prescription: ' + e.message)
     } finally {
       setSubmittingRx(false)
@@ -249,9 +269,27 @@ export default function DoctorDashboard() {
   const deletePrescription = async (rxId) => {
     if (!confirm('Are you sure you want to delete this prescription history?')) return
     try {
+      const { data: docsToDelete } = await supabase
+        .from('prescription_documents')
+        .select('storage_path')
+        .eq('prescription_id', rxId)
+
+      const paths = (docsToDelete || []).map((d) => d.storage_path).filter(Boolean)
+      if (paths.length > 0) {
+        const { error: storageError } = await supabase.storage
+          .from('patient_documents')
+          .remove(paths)
+        if (storageError) console.warn('Storage delete warning:', storageError)
+      }
+
       const { error } = await supabase.from('prescriptions').delete().eq('id', rxId)
       if (error) throw error
       setPatientRx((prev) => prev.filter((rx) => rx.id !== rxId))
+      setRxDocs((prev) => {
+        const next = { ...prev }
+        delete next[rxId]
+        return next
+      })
       if (expandedRx === rxId) setExpandedRx(null)
     } catch (error) {
       alert('Failed to delete prescription: ' + error.message)
@@ -277,11 +315,12 @@ export default function DoctorDashboard() {
   const sendMessage = async (rxId, text) => {
     if (!text?.trim() || !selectedPatient) return
     try {
-      await supabase.from('direct_messages').insert({
+      const { error } = await supabase.from('direct_messages').insert({
         link_id: selectedPatient.id,
         sender_id: profile.id,
         message_text: text,
       })
+      if (error) throw error
       loadMessages(rxId)
     } catch (e) {
       alert(e.message)

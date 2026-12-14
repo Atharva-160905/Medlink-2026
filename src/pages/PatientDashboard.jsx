@@ -206,11 +206,12 @@ export default function PatientDashboard() {
     }
 
     try {
-      await supabase.from('direct_messages').insert({
+      const { error } = await supabase.from('direct_messages').insert({
         link_id: link.id,
         sender_id: profile.id,
         message_text: text,
       })
+      if (error) throw error
       loadRxDetails(rxId)
     } catch (error) {
       console.error(error)
@@ -237,11 +238,12 @@ export default function PatientDashboard() {
 
   const sendGlobalMessage = async (linkId, text) => {
     try {
-      await supabase.from('direct_messages').insert({
+      const { error } = await supabase.from('direct_messages').insert({
         link_id: linkId,
         sender_id: profile.id,
         message_text: text,
       })
+      if (error) throw error
       loadGlobalChat(linkId)
     } catch (error) {
       console.error(error)
@@ -270,9 +272,27 @@ export default function PatientDashboard() {
   const handleDeletePrescription = async (rxId) => {
     if (!confirm('Delete this prescription thread?')) return
     try {
+      const { data: docsToDelete } = await supabase
+        .from('prescription_documents')
+        .select('storage_path')
+        .eq('prescription_id', rxId)
+
+      const paths = (docsToDelete || []).map((d) => d.storage_path).filter(Boolean)
+      if (paths.length > 0) {
+        const { error: storageError } = await supabase.storage
+          .from('patient_documents')
+          .remove(paths)
+        if (storageError) console.warn('Storage delete warning:', storageError)
+      }
+
       const { error } = await supabase.from('prescriptions').delete().eq('id', rxId)
       if (error) throw error
       setPrescriptions((prev) => prev.filter((p) => p.id !== rxId))
+      setRxDocs((prev) => {
+        const next = { ...prev }
+        delete next[rxId]
+        return next
+      })
       if (expandedRx === rxId) setExpandedRx(null)
     } catch (error) {
       alert('Failed to delete: ' + error.message)
@@ -392,6 +412,10 @@ export default function PatientDashboard() {
         if (error) throw error
         const text = await extractTextFromUrl(data.signedUrl)
         summary = await generateMedicalSummary(text)
+      }
+
+      if (!summary || !summary.trim() || summary.startsWith('Error:')) {
+        throw new Error(summary || 'AI returned an empty summary.')
       }
 
       // Save to DB
