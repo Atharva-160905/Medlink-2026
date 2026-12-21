@@ -28,7 +28,7 @@ import {
   AlertTriangle
 } from 'lucide-react'
 
-import { generateMedicalSummary } from '../lib/ai'
+import { generateMedicalSummary, ingestDocumentForRag } from '../lib/ai'
 import MedicalChatbot from '../components/MedicalChatbot'
 import ChatModal from '../components/ChatModal'
 import Logo from '../components/Logo'
@@ -60,9 +60,10 @@ export default function PatientDashboard() {
   const [selectedCategory, setSelectedCategory] = useState('All')
   const [copiedId, setCopiedId] = useState(false)
 
-  // AI Summary State
+  // AI Summary & RAG Indexing State
   const [summarizing, setSummarizing] = useState({}) // { docId: boolean }
   const [summaries, setSummaries] = useState({}) // { docId: string }
+  const [syncingRecords, setSyncingRecords] = useState(false)
   const [activeSummaryDoc, setActiveSummaryDoc] = useState(null) // Doc to show in modal
   const [viewDocTab, setViewDocTab] = useState('summary') // 'summary' | 'original'
 
@@ -418,22 +419,44 @@ export default function PatientDashboard() {
       if (uploadError) throw uploadError
 
       // Record in DB
-      const { error: dbError } = await supabase.from('documents').insert({
-        patient_id: profile.id,
-        filename: file.name,
-        storage_path: filePath,
-        file_type: fileExt,
-        title: recordForm.title.trim(),
-        type: recordForm.type,
-        description: recordForm.description?.trim() || null,
-      })
+      const { data: insertedDoc, error: dbError } = await supabase
+        .from('documents')
+        .insert({
+          patient_id: profile.id,
+          filename: file.name,
+          storage_path: filePath,
+          file_type: fileExt,
+          title: recordForm.title.trim(),
+          type: recordForm.type,
+          description: recordForm.description?.trim() || null,
+        })
+        .select()
+        .single()
 
       if (dbError) throw dbError
 
-      // Refresh & Reset
+      // Refresh & Reset immediately so upload feels instant
       await loadData(profile.id)
       setRecordForm({ title: '', type: 'Lab Result', description: '', file: null })
       setShowRecordModal(false)
+
+      // Background single-pass RAG extraction + AI summary generation
+      if (insertedDoc?.id) {
+        setDocuments((prev) =>
+          prev.map((d) => (d.id === insertedDoc.id ? { ...d, rag_status: 'indexing' } : d))
+        )
+        ingestDocumentForRag(insertedDoc.id)
+          .then((res) => {
+            if (res?.summary) {
+              setSummaries((prev) => ({ ...prev, [insertedDoc.id]: res.summary }))
+            }
+            loadData(profile.id)
+          })
+          .catch((ragErr) => {
+            console.warn('Background RAG indexing failed:', ragErr)
+            loadData(profile.id)
+          })
+      }
     } catch (error) {
       console.error('Upload flow error:', error)
       alert('Upload failed: ' + error.message)
@@ -474,24 +497,33 @@ export default function PatientDashboard() {
 
   async function handleSummarize(doc, forceRegenerate = false) {
     const existingSummary = doc.summary || summaries[doc.id]
-    if (existingSummary && !forceRegenerate) {
+    if (existingSummary && !forceRegenerate && doc.rag_status === 'indexed') {
       setActiveSummaryDoc({ ...doc, summary: existingSummary })
       setViewDocTab('summary')
+      return
+    }
+    if (existingSummary && !forceRegenerate && doc.rag_status !== 'indexed') {
+      setActiveSummaryDoc({ ...doc, summary: existingSummary })
+      setViewDocTab('summary')
+      // Silently ensure older record is indexed for RAG too
+      ingestDocumentForRag(doc.id, false)
+        .then(() => profile?.id && loadData(profile.id))
+        .catch(() => {})
       return
     }
 
     try {
       setSummarizing((prev) => ({ ...prev, [doc.id]: true }))
 
-      // Generate Summary via secure Edge Function (Gemini Multimodal Vision)
+      // Single-pass ingest: generates plain-English summary AND extracts RAG vectors
       let summary = ''
+      let indexedInEdge = false
       try {
-        summary = await generateMedicalSummary({
-          storagePath: doc.storage_path,
-          filename: doc.filename || doc.storage_path,
-        })
+        const res = await ingestDocumentForRag(doc.id, forceRegenerate)
+        summary = res?.summary || ''
+        indexedInEdge = true
       } catch (multimodalErr) {
-        console.error('Multimodal summary error:', multimodalErr)
+        console.error('Multimodal summary/ingest error:', multimodalErr)
         const isPdf = (doc.filename || doc.storage_path || '').toLowerCase().includes('.pdf')
         if (
           isPdf ||
@@ -517,26 +549,66 @@ export default function PatientDashboard() {
         throw new Error(summary || 'AI returned an empty summary.')
       }
 
-      // Save to DB
-      const { error: updateError } = await supabase
-        .from('documents')
-        .update({ summary: summary })
-        .eq('id', doc.id)
-
-      if (updateError) throw updateError
+      if (!indexedInEdge) {
+        const { error: updateError } = await supabase
+          .from('documents')
+          .update({ summary: summary })
+          .eq('id', doc.id)
+        if (updateError) throw updateError
+      }
 
       // Update State
-      setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...d, summary } : d)))
+      setDocuments((prev) =>
+        prev.map((d) =>
+          d.id === doc.id
+            ? { ...d, summary, ...(indexedInEdge ? { rag_status: 'indexed' } : {}) }
+            : d
+        )
+      )
       setSummaries((prev) => ({ ...prev, [doc.id]: summary }))
 
       // Open Modal with new summary
-      setActiveSummaryDoc({ ...doc, summary })
+      setActiveSummaryDoc({
+        ...doc,
+        summary,
+        ...(indexedInEdge ? { rag_status: 'indexed' } : {}),
+      })
       setViewDocTab('summary')
     } catch (err) {
       console.error(err)
       alert('Failed to generate summary: ' + err.message)
     } finally {
       setSummarizing((prev) => ({ ...prev, [doc.id]: false }))
+    }
+  }
+
+  const handleSyncUnindexedRecords = async () => {
+    const pendingDocs = documents.filter((d) => d.rag_status !== 'indexed')
+    if (pendingDocs.length === 0 || syncingRecords) return
+
+    setSyncingRecords(true)
+    try {
+      for (let i = 0; i < pendingDocs.length; i++) {
+        const target = pendingDocs[i]
+        setDocuments((prev) =>
+          prev.map((d) => (d.id === target.id ? { ...d, rag_status: 'indexing' } : d))
+        )
+        try {
+          const res = await ingestDocumentForRag(target.id, false)
+          if (res?.summary) {
+            setSummaries((prev) => ({ ...prev, [target.id]: res.summary }))
+          }
+        } catch (err) {
+          console.warn(`Failed indexing ${target.filename}:`, err)
+        }
+        // Gentle sequential delay to stay well under Gemini free-tier RPM
+        if (i < pendingDocs.length - 1) {
+          await new Promise((r) => setTimeout(r, 1200))
+        }
+      }
+      if (profile?.id) await loadData(profile.id)
+    } finally {
+      setSyncingRecords(false)
     }
   }
 
@@ -1048,21 +1120,30 @@ export default function PatientDashboard() {
                             </span>
                           </div>
 
-                          {/* Quick AI Translation Badge */}
-                          {hasSummary ? (
+                          {/* Quick AI Translation & RAG Status Badge */}
+                          {doc.rag_status === 'indexing' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-50 text-teal-700 border border-teal-200">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>Indexing AI...</span>
+                            </span>
+                          ) : hasSummary ? (
                             <button
                               onClick={() => handleViewDocument(doc, 'summary')}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors"
-                              title="Click to view AI Explanation"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+                              title={
+                                doc.rag_status === 'indexed'
+                                  ? 'AI Summary Ready & Indexed for Chat'
+                                  : 'Click to view AI Explanation'
+                              }
                             >
                               <CheckCircle2 className="h-3 w-3" />
-                              <span>AI Explained</span>
+                              <span>{doc.rag_status === 'indexed' ? 'AI Ready' : 'AI Explained'}</span>
                             </button>
                           ) : (
                             <button
                               onClick={() => handleSummarize(doc)}
                               disabled={isCurrentSummarizing}
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 hover:text-slate-900 transition-colors disabled:opacity-50"
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 hover:text-slate-900 transition-colors disabled:opacity-50 cursor-pointer"
                               title="Generate plain-English explanation"
                             >
                               {isCurrentSummarizing ? (
@@ -1806,8 +1887,23 @@ export default function PatientDashboard() {
         />
       )}
 
-      {/* FLOATING MEDICAL AI ASSISTANT */}
-      <MedicalChatbot />
+      {/* FLOATING MEDICAL AI ASSISTANT (RAG + GLOSSARY) */}
+      <MedicalChatbot
+        userRole="patient"
+        unindexedCount={documents.filter((d) => d.rag_status !== 'indexed').length}
+        syncingRecords={syncingRecords}
+        onSyncRecords={handleSyncUnindexedRecords}
+        onOpenCitation={(cit) => {
+          if (cit.documentId) {
+            const targetDoc = documents.find((d) => d.id === cit.documentId)
+            if (targetDoc) handleViewDocument(targetDoc, 'summary')
+          } else if (cit.prescriptionId) {
+            setActiveTab('chats')
+            setExpandedRx(cit.prescriptionId)
+            loadRxDetails(cit.prescriptionId)
+          }
+        }}
+      />
     </div>
   )
 }

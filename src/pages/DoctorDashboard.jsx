@@ -31,6 +31,7 @@ import MedicalChatbot from '../components/MedicalChatbot'
 import ChatModal from '../components/ChatModal'
 import Logo from '../components/Logo'
 import MedicalReportSummary from '../components/MedicalReportSummary'
+import { ingestPrescriptionForRag } from '../lib/ai'
 
 export default function DoctorDashboard() {
   const navigate = useNavigate()
@@ -59,6 +60,8 @@ export default function DoctorDashboard() {
   // Document Inspection Modal for Doctor
   const [activeDocModal, setActiveDocModal] = useState(null)
   const [docModalTab, setDocModalTab] = useState('original') // 'original' | 'summary'
+  const [copilotOpenSignal, setCopilotOpenSignal] = useState(0)
+  const [syncingRx, setSyncingRx] = useState(false)
 
   const loadPatients = useCallback(async (doctorId) => {
     setLoading(true)
@@ -266,6 +269,13 @@ export default function DoctorDashboard() {
       setNewRx('')
       setUploadFiles([])
       loadPatientDetails(selectedPatient.patient.id)
+
+      // Background index prescription + attachments for RAG
+      if (rxData?.id) {
+        ingestPrescriptionForRag(rxData.id)
+          .then(() => loadPatientDetails(selectedPatient.patient.id))
+          .catch((ragErr) => console.warn('Prescription RAG indexing warning:', ragErr))
+      }
     } catch (e) {
       // Roll back partially created storage files and prescription row
       if (uploadedPaths.length > 0) {
@@ -398,6 +408,30 @@ export default function DoctorDashboard() {
       loadMessages(rxId)
     } catch (e) {
       alert(e.message)
+    }
+  }
+
+  const handleSyncPatientRx = async () => {
+    const pendingRx = patientRx.filter((r) => r.rag_status !== 'indexed')
+    if (pendingRx.length === 0 || syncingRx) return
+
+    setSyncingRx(true)
+    try {
+      for (let i = 0; i < pendingRx.length; i++) {
+        try {
+          await ingestPrescriptionForRag(pendingRx[i].id)
+        } catch (err) {
+          console.warn('Failed indexing prescription:', err)
+        }
+        if (i < pendingRx.length - 1) {
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+      }
+      if (selectedPatient?.patient?.id) {
+        await loadPatientDetails(selectedPatient.patient.id)
+      }
+    } finally {
+      setSyncingRx(false)
     }
   }
 
@@ -596,6 +630,15 @@ export default function DoctorDashboard() {
 
               {/* Patient Quick Actions */}
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <button
+                  onClick={() => setCopilotOpenSignal((n) => n + 1)}
+                  className="px-3.5 py-2 bg-teal-50 border border-teal-200 text-teal-800 rounded-xl text-xs sm:text-sm font-semibold hover:bg-teal-100 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  title="Ask AI across this patient's records & your prescriptions"
+                >
+                  <Sparkles className="h-4 w-4 text-teal-600" />
+                  <span>Chart AI Copilot</span>
+                </button>
+
                 <button
                   onClick={() => navigate(`/profile/${selectedPatient.patient.id}`)}
                   className="px-3.5 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl text-xs sm:text-sm font-semibold hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
@@ -1341,8 +1384,39 @@ export default function DoctorDashboard() {
         />
       )}
 
-      {/* FLOATING MEDICAL AI ASSISTANT */}
-      <MedicalChatbot />
+      {/* FLOATING MEDICAL AI ASSISTANT (SCOPED PATIENT COPILOT + GLOSSARY) */}
+      <MedicalChatbot
+        userRole="doctor"
+        patientContext={
+          selectedPatient
+            ? {
+                id: selectedPatient.patient_id,
+                fullName: selectedPatient.patient?.full_name || 'Patient',
+                publicId: selectedPatient.patient?.public_id || '',
+              }
+            : null
+        }
+        unindexedCount={
+          selectedPatient
+            ? patientRx.filter((r) => r.rag_status !== 'indexed').length
+            : 0
+        }
+        syncingRecords={syncingRx}
+        onSyncRecords={handleSyncPatientRx}
+        openSignal={copilotOpenSignal}
+        onOpenCitation={(cit) => {
+          if (cit.documentId) {
+            const targetDoc = patientDocs.find((d) => d.id === cit.documentId)
+            if (targetDoc) {
+              setActiveDocModal(targetDoc)
+              setDocModalTab(targetDoc.summary ? 'summary' : 'original')
+            }
+          } else if (cit.prescriptionId) {
+            setExpandedRx(cit.prescriptionId)
+            loadMessages(cit.prescriptionId)
+          }
+        }}
+      />
     </div>
   )
 }
